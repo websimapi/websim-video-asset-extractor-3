@@ -89,66 +89,71 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
 
-    processButton.addEventListener('click', () => {
+    processButton.addEventListener('click', async () => {
         if (!video || !video.src || video.src.endsWith('placeholder.png')) {
             alert('Please upload a video first.');
             return;
         }
 
         if (isCapturing) return;
-
-        // --- FIX FOR BOUNCING GIFS ---
-        // Pre-calculate the stable source rectangles for each cell before capture.
-        // This is now done in updateCellRects and we just copy the latest preview state.
-        cellCaptureRects = JSON.parse(JSON.stringify(cellPreviewRects));
-        // --- END FIX ---
-
-        video.currentTime = 0;
         isCapturing = true;
+
+        // Stop the preview loop while capturing to avoid conflicts
+        if (previewLoopId) {
+            cancelAnimationFrame(previewLoopId);
+            previewLoopId = null;
+        }
+
+        // Pre-calculate the stable source rectangles for each cell before capture.
+        cellCaptureRects = JSON.parse(JSON.stringify(cellPreviewRects));
+        
+        video.pause();
+        video.currentTime = 0;
+        
         cellFrames = Array.from({ length: rowsInput.value * colsInput.value }, () => []);
         
         processButton.disabled = true;
-        processButton.textContent = 'Capturing...';
 
+        const gifFps = parseInt(gifFpsInput.value, 10);
         const captureDuration = parseFloat(gifDurationInput.value);
+        const frameInterval = 1 / gifFps;
+        const totalFramesToCapture = Math.floor(captureDuration * gifFps);
 
-        // --- FIX FOR BUG 2 ---
-        // Ensure every cell has at least one frame.
-        const checkCaptureComplete = () => {
-            const allCellsHaveFrames = cellFrames.every(frames => frames.length > 0);
-            if (allCellsHaveFrames) {
-                isCapturing = false;
-                console.log(`Finished capturing. All ${cellFrames.length} cells have frames.`);
-                processButton.disabled = false;
-                processButton.textContent = '2. Capture Frames';
-                video.pause();
-                video.currentTime = 0;
-            } else if (video.currentTime >= captureDuration) {
-                isCapturing = false;
-                const emptyCells = cellFrames.map((f, i) => f.length === 0 ? i : -1).filter(i => i !== -1);
-                console.warn(`Capture duration reached. The following cells have no frames: ${emptyCells.join(', ')}.`);
-                processButton.disabled = false;
-                processButton.textContent = '2. Capture Frames';
-                video.pause();
-                video.currentTime = 0;
-            } else {
-                 setTimeout(checkCaptureComplete, 100);
-            }
-        };
-        setTimeout(checkCaptureComplete, 100);
-        // --- END FIX ---
-        
-        video.play().catch(err => {
-            alert("Could not play video to capture. Make sure you've interacted with the page.");
-            console.error("Video play error:", err);
-            isCapturing = false; // Reset state on error
-            processButton.disabled = false;
-            processButton.textContent = '2. Capture Frames';
-        });
+        for (let i = 0; i < totalFramesToCapture; i++) {
+            const time = i * frameInterval;
+            processButton.textContent = `Capturing... ${i + 1}/${totalFramesToCapture}`;
+            
+            video.currentTime = time;
+            
+            await new Promise(resolve => {
+                const onSeeked = () => {
+                    video.removeEventListener('seeked', onSeeked);
+                    resolve();
+                };
+                video.addEventListener('seeked', onSeeked);
+            });
+
+            captureFrame();
+        }
+
+        isCapturing = false;
+        processButton.disabled = false;
+        processButton.textContent = '2. Capture Frames';
+        video.currentTime = 0;
+
+        // Restart the preview loop
+        startPreviewLoop();
+
+        const emptyCells = cellFrames.map((f, i) => f.length === 0 ? i : -1).filter(i => i !== -1);
+        if (emptyCells.length > 0) {
+            console.warn(`Capture finished, but some cells have no frames: ${emptyCells.join(', ')}.`);
+        } else {
+            console.log(`Finished capturing ${totalFramesToCapture} frames for all ${cellFrames.length} cells.`);
+        }
     });
     
     generateGifsButton.addEventListener('click', () => {
-        if (!cellFrames.length) {
+        if (!cellFrames.length || cellFrames.every(f => f.length === 0)) {
             alert('Please process the video first to capture frames.');
             return;
         }
@@ -227,7 +232,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 statusEl.textContent = 'Done!';
 
                 gifsCompleted++;
-                if (gifsCompleted === totalCells) {
+                if (gifsCompleted >= cellFrames.filter(f => f.length > 0).length) {
                     generateGifsButton.disabled = false;
                     generateGifsButton.textContent = '3. Generate GIFs';
                 }
@@ -326,29 +331,6 @@ document.addEventListener('DOMContentLoaded', () => {
                         }
                         cellCtx.putImageData(imageData, 0, 0);
 
-                        if (isCapturing) {
-                            // During capture, use the separate, locked-in cellCaptureRects
-                            const captureRect = cellCaptureRects[cellIndex];
-                            if (!captureRect) continue;
-                            
-                            const frameCanvas = document.createElement('canvas');
-                            frameCanvas.width = captureRect.sWidth;
-                            frameCanvas.height = captureRect.sHeight;
-                            const frameCtx = frameCanvas.getContext('2d');
-
-                            // Create a new ImageData from the hidden canvas using capture dimensions
-                            const frameImageData = hiddenCtx.getImageData(captureRect.sx, captureRect.sy, captureRect.sWidth, captureRect.sHeight);
-                            const frameData = frameImageData.data;
-                            for (let i = 0; i < frameData.length; i += 4) {
-                                if (frameData[i] <= threshold && frameData[i+1] <= threshold && frameData[i+2] <= threshold) {
-                                    frameData[i+3] = 0;
-                                }
-                            }
-                            // Put the processed (transparent) image data onto the frame canvas
-                            frameCtx.putImageData(frameImageData, 0, 0);
-
-                            cellFrames[cellIndex].push(frameCanvas);
-                        }
                     } catch (e) {
                          if (e instanceof DOMException && e.name === "IndexSizeError") {
                             // This can happen if padding is too large or crop area is outside bounds.
@@ -365,6 +347,35 @@ document.addEventListener('DOMContentLoaded', () => {
             previewLoopId = requestAnimationFrame(updatePreviewLoop);
         }
         updatePreviewLoop();
+    }
+
+    function captureFrame() {
+        const threshold = parseInt(thresholdInput.value);
+        hiddenCtx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
+
+        cellCaptureRects.forEach((captureRect, cellIndex) => {
+            if (!captureRect || captureRect.sWidth < 1 || captureRect.sHeight < 1) return;
+
+            try {
+                const frameCanvas = document.createElement('canvas');
+                frameCanvas.width = captureRect.sWidth;
+                frameCanvas.height = captureRect.sHeight;
+                const frameCtx = frameCanvas.getContext('2d');
+
+                const frameImageData = hiddenCtx.getImageData(captureRect.sx, captureRect.sy, captureRect.sWidth, captureRect.sHeight);
+                const frameData = frameImageData.data;
+
+                for (let i = 0; i < frameData.length; i += 4) {
+                    if (frameData[i] <= threshold && frameData[i + 1] <= threshold && frameData[i + 2] <= threshold) {
+                        frameData[i + 3] = 0;
+                    }
+                }
+                frameCtx.putImageData(frameImageData, 0, 0);
+                cellFrames[cellIndex].push(frameCanvas);
+            } catch (e) {
+                console.error(`Error capturing frame for cell ${cellIndex}:`, e);
+            }
+        });
     }
 
     // New helper function to calculate preview rects on the fly for display purposes
